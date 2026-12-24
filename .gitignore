@@ -1,0 +1,4 @@
+keys.txt
+*.ipa
+*.zip
+__pycache__/

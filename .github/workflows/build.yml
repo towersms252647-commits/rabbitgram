@@ -1,0 +1,114 @@
+name: Build Telegram
+on:
+  workflow_dispatch:
+    inputs:
+      configuration:
+        description: Вид сборки
+        type: choice
+        options: [release_arm64, debug_arm64]
+        default: release_arm64
+permissions:
+  contents: read
+concurrency: build
+env:
+  TELEGRAM_COMMIT: 4334a025cfdfcbf10ed5d98d5f07914797e7c19f
+  SOURCE: /Users/Shared/telegram-ios
+  CACHE: /Users/Shared/telegram-cache
+jobs:
+  build:
+    runs-on: xcode-27
+    timeout-minutes: 355
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.12'
+
+      - name: Скачать исходники Telegram
+        run: |
+          set -euo pipefail
+          mkdir -p "$SOURCE"
+          cd "$SOURCE"
+          git init -q
+          git remote add origin https://github.com/TelegramMessenger/Telegram-iOS.git
+          git fetch -q --depth 1 origin "$TELEGRAM_COMMIT"
+          git checkout -q FETCH_HEAD
+          git submodule update --init --recursive --depth 1 --jobs 8
+
+      - name: Выбрать Xcode и освободить место
+        run: |
+          set -euo pipefail
+          VERSION=$(python3 -c 'import json, os; print(json.load(open(os.environ["SOURCE"] + "/versions.json"))["xcode"])')
+          KEEP=$(realpath "/Applications/Xcode_$VERSION.app")
+          sudo xcode-select -s "$KEEP/Contents/Developer"
+          for APP in /Applications/Xcode*.app; do
+            if [ ! -L "$APP" ] && [ "$(realpath "$APP")" != "$KEEP" ]; then sudo rm -rf "$APP"; fi
+          done
+          rm -rf "$HOME/Library/Android"
+          xcodebuild -version
+          sysctl -n hw.ncpu hw.memsize
+          df -h /
+
+      - name: Подготовить исходники и временную подпись
+        run: |
+          set -euo pipefail
+          python3 tools/patch_source.py "$SOURCE"
+          mkdir -p "$RUNNER_TEMP/signing/profiles" "$RUNNER_TEMP/signing/certs"
+          cp "$SOURCE"/build-system/fake-codesigning/certs/* "$RUNNER_TEMP/signing/certs/"
+          python3 tools/make_profile.py config.json "$RUNNER_TEMP/signing/certs/Public.cer" \
+            "$RUNNER_TEMP/signing/profiles/Telegram.mobileprovision"
+          cd "$SOURCE"
+          python3 build-system/Make/ImportCertificates.py --path "$RUNNER_TEMP/signing/certs"
+          security find-identity -p codesigning
+
+      - name: Вернуть кэш прошлой сборки
+        uses: actions/cache/restore@v6
+        with:
+          path: ${{ env.CACHE }}
+          key: telegram-${{ inputs.configuration }}-${{ env.TELEGRAM_COMMIT }}-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: telegram-${{ inputs.configuration }}-${{ env.TELEGRAM_COMMIT }}-
+
+      - name: Собрать
+        id: build
+        # Меньше общего предела, чтобы при нехватке времени успеть сохранить кэш и продолжить со следующего запуска.
+        timeout-minutes: 285
+        env:
+          CONFIGURATION: ${{ inputs.configuration }}
+        run: |
+          set -euo pipefail
+          cd "$SOURCE"
+          python3 -u build-system/Make/Make.py \
+            --bazelUserRoot=/private/var/tmp/_bazel_telegram \
+            --cacheDir="$CACHE" \
+            build \
+            --configurationPath="$GITHUB_WORKSPACE/config.json" \
+            --codesigningInformationPath="$RUNNER_TEMP/signing" \
+            --configuration="$CONFIGURATION" \
+            --buildNumber=100001
+
+      - name: Название и иконка
+        run: |
+          set -euo pipefail
+          python3 tools/ipa_tool.py brand "$SOURCE/bazel-bin/Telegram/Telegram.ipa" RabbitGram-no-keys.ipa icon
+          shasum -a 256 RabbitGram-no-keys.ipa
+          ls -lh RabbitGram-no-keys.ipa
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: RabbitGram-no-keys
+          path: RabbitGram-no-keys.ipa
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Размер кэша и свободное место
+        if: always()
+        run: |
+          df -h /
+          du -sh "$CACHE" || true
+
+      - name: Сохранить кэш
+        if: always() && (steps.build.outcome == 'success' || steps.build.outcome == 'failure' || steps.build.outcome == 'cancelled')
+        uses: actions/cache/save@v6
+        with:
+          path: ${{ env.CACHE }}
+          key: telegram-${{ inputs.configuration }}-${{ env.TELEGRAM_COMMIT }}-${{ github.run_id }}-${{ github.run_attempt }}
