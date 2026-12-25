@@ -201,6 +201,15 @@ replace(camera, """        self.recorder?.appendVideoSampleBuffer(
         self.recorder?.appendVideoSampleBuffer(
 """)
 
+# Микрофон Bluetooth-наушников даёт 16 кГц, и с 64 кбит/с запись не стартует (ошибка -11861).
+# Для низких частот битрейт выбирает сам кодировщик.
+replace("submodules/Camera/CameraNeo/Sources/VideoRecorder.swift", """                audioSettings[AVNumberOfChannelsKey] = format.channelCount
+""", """                audioSettings[AVNumberOfChannelsKey] = format.channelCount
+                if format.sampleRate < 32000.0 {
+                    audioSettings[AVEncoderBitRateKey] = nil
+                }
+""")
+
 # Кролик на экране съёмки: слой поверх картинки камеры.
 preview = "submodules/Camera/CameraNeo/Sources/CameraPreviewView.swift"
 replace(preview, """    private let placeholderView = UIImageView()
@@ -249,17 +258,23 @@ replace(settings, """    case connection
 """, """    case connection
     case sensitiveContent
     case fingerEffects
+    case messageHistory
 }
 """)
 replace(settings, """    case connectionProxy(PresentationTheme, String, String)
 """, """    case connectionProxy(PresentationTheme, String, String)
     case fingerEffects(Bool)
     case fingerEffectsInfo
+    case keepDeletedMessages(Bool)
+    case keepEditHistory(Bool)
+    case messageHistoryInfo
 """)
 replace(settings, """                return DataAndStorageSection.connection.rawValue
 """, """                return DataAndStorageSection.connection.rawValue
             case .fingerEffects, .fingerEffectsInfo:
                 return DataAndStorageSection.fingerEffects.rawValue
+            case .keepDeletedMessages, .keepEditHistory, .messageHistoryInfo:
+                return DataAndStorageSection.messageHistory.rawValue
 """)
 replace(settings, """            case .connectionHeader:
                 return 38
@@ -267,6 +282,12 @@ replace(settings, """            case .connectionHeader:
                 return 100
             case .fingerEffectsInfo:
                 return 101
+            case .keepDeletedMessages:
+                return 102
+            case .keepEditHistory:
+                return 103
+            case .messageHistoryInfo:
+                return 104
             case .connectionHeader:
                 return 38
 """)
@@ -283,6 +304,24 @@ replace(settings, """            case let .connectionHeader(lhsTheme, lhsText):
                 } else {
                     return false
                 }
+            case let .keepDeletedMessages(value):
+                if case .keepDeletedMessages(value) = rhs {
+                    return true
+                } else {
+                    return false
+                }
+            case let .keepEditHistory(value):
+                if case .keepEditHistory(value) = rhs {
+                    return true
+                } else {
+                    return false
+                }
+            case .messageHistoryInfo:
+                if case .messageHistoryInfo = rhs {
+                    return true
+                } else {
+                    return false
+                }
             case let .connectionHeader(lhsTheme, lhsText):
 """)
 replace(settings, """            case let .connectionHeader(_, text):
@@ -292,12 +331,25 @@ replace(settings, """            case let .connectionHeader(_, text):
                 })
             case .fingerEffectsInfo:
                 return ItemListTextItem(presentationData: presentationData, text: .plain("Подними указательный палец во время записи кружка, и на нём появится кролик."), sectionId: self.section)
+            case let .keepDeletedMessages(value):
+                return ItemListSwitchItem(presentationData: presentationData, systemStyle: .glass, title: "Удалённые сообщения", value: value, sectionId: self.section, style: .blocks, updated: { value in
+                    UserDefaults.standard.set(value, forKey: RabbitGramSettings.keepDeletedMessagesKey)
+                })
+            case let .keepEditHistory(value):
+                return ItemListSwitchItem(presentationData: presentationData, systemStyle: .glass, title: "История правок", value: value, sectionId: self.section, style: .blocks, updated: { value in
+                    UserDefaults.standard.set(value, forKey: RabbitGramSettings.keepEditHistoryKey)
+                })
+            case .messageHistoryInfo:
+                return ItemListTextItem(presentationData: presentationData, text: .plain("Сообщения, которые удалил собеседник, останутся на этом устройстве с пометкой. Прежний текст изменённых сообщений открывается в меню сообщения. Исчезающие сообщения и секретные чаты не сохраняются."), sectionId: self.section)
             case let .connectionHeader(_, text):
 """)
 replace(settings, """strings.SocksProxySetup_Title, proxyValue))
 """, """strings.SocksProxySetup_Title, proxyValue))
     entries.append(.fingerEffects(UserDefaults.standard.object(forKey: "rabbitgram.fingerEffects") as? Bool ?? true))
     entries.append(.fingerEffectsInfo)
+    entries.append(.keepDeletedMessages(RabbitGramSettings.keepDeletedMessages))
+    entries.append(.keepEditHistory(RabbitGramSettings.keepEditHistory))
+    entries.append(.messageHistoryInfo)
 """)
 
 # Команда «.q».
@@ -313,6 +365,99 @@ replace("submodules/TelegramUI/Sources/ChatControllerNode.swift", """           
             var messages: [EnqueueMessage] = []
             
             let effectiveInputText: NSAttributedString
+""")
+
+# Удалённые сообщения и история правок. Сама логика в source/…/RabbitGram/KeptMessages.swift.
+replace("submodules/TelegramCore/Sources/Account/AccountManager.swift", """    declareEncodable(EditedMessageAttribute.self, f: { EditedMessageAttribute(decoder: $0) })
+""", """    declareEncodable(EditedMessageAttribute.self, f: { EditedMessageAttribute(decoder: $0) })
+    declareEncodable(KeptDeletedMessageAttribute.self, f: { KeptDeletedMessageAttribute(decoder: $0) })
+    declareEncodable(KeptEditHistoryMessageAttribute.self, f: { KeptEditHistoryMessageAttribute(decoder: $0) })
+""")
+replace("submodules/TelegramCore/Sources/SyncCore/SyncCore_StandaloneAccountTransaction.swift", """                updated.append(previousEphemeralReplacement)
+            }
+""", """                updated.append(previousEphemeralReplacement)
+            }
+            mergeKeptAttributes(previous: previous, updated: &updated)
+""")
+replace("submodules/TelegramCore/Sources/State/ServerMessageMerge.swift", """    var updatedMedia = message.media
+""", """    appendKeptEditHistory(previous: previousMessage, updatedText: message.text, attributes: &updatedAttributes)
+
+    var updatedMedia = message.media
+""")
+replay = "submodules/TelegramCore/Sources/State/Sync/StateReplay+Messages.swift"
+replace(replay, """    func applyDeleteMessagesWithGlobalIds(_ ids: [Int32]) {
+""", """    func applyDeleteMessagesWithGlobalIds(_ ids: [Int32]) {
+        let keptIds = Set(keepDeletedMessages(transaction: transaction, ids: transaction.messageIdsForGlobalIds(ids)).map { $0.id })
+        let ids = ids.filter { !keptIds.contains($0) }
+""")
+replace(replay, """    func applyDeleteMessages(_ ids: [MessageId]) {
+""", """    func applyDeleteMessages(_ ids: [MessageId]) {
+        let keptIds = keepDeletedMessages(transaction: transaction, ids: ids)
+        let ids = ids.filter { !keptIds.contains($0) }
+""")
+replace("submodules/TelegramCore/Sources/State/StoredMessageConfirmation.swift", """    var regularIds: [MessageId] = []
+    var channelIds: [MessageId] = []
+""", """    let keptIds = keepDeletedMessages(transaction: transaction, ids: ids)
+    let ids = ids.filter { !keptIds.contains($0) }
+    var regularIds: [MessageId] = []
+    var channelIds: [MessageId] = []
+""")
+# Сверка истории с сервером: оставленные сообщения больше не проверяются, а новые пропавшие тоже помечаются.
+validation = "submodules/TelegramCore/Sources/State/HistoryViewStateValidation.swift"
+replace(validation, """    func isMessageValid(_ message: Message) -> Bool {
+""", """    func isMessageValid(_ message: Message) -> Bool {
+        if message.isKeptAfterDeletion {
+            return true
+        }
+""")
+replace(validation, """                                } else {
+                                    _internal_deleteMessages(transaction: transaction, mediaBox: postbox.mediaBox, ids: [id])
+""", """                                } else if keepDeletedMessages(transaction: transaction, ids: [id]).isEmpty {
+                                    _internal_deleteMessages(transaction: transaction, mediaBox: postbox.mediaBox, ids: [id])
+""")
+replace(validation, """                    for id in removedMessageIds {
+                        if !validMessageIds.contains(id) {
+                            _internal_deleteMessages(""", """                    for id in removedMessageIds {
+                        if !validMessageIds.contains(id) && keepDeletedMessages(transaction: transaction, ids: [id]).isEmpty {
+                            _internal_deleteMessages(""")
+replace(validation, """                // The server no longer has it, whatever the view's tag (I-1: untagging it kept a ghost, stamped).
+""", """                // The server no longer has it, whatever the view's tag (I-1: untagging it kept a ghost, stamped).
+                if !keepDeletedMessages(transaction: transaction, ids: [id]).isEmpty {
+                    continue
+                }
+""")
+replace("submodules/TelegramUI/Components/Chat/ChatMessageDateAndStatusNode/Sources/StringForMessageTimestampStatus.swift", """            dateText = "\\(authorTitle), \\(dateText)"
+        }
+    }
+""", """            dateText = "\\(authorTitle), \\(dateText)"
+        }
+    }
+    
+    if message.attributes.contains(where: { $0 is KeptDeletedMessageAttribute }) {
+        dateText = "удалено \\(dateText)"
+    }
+""")
+menus = "submodules/TelegramUI/Sources/ChatInterfaceStateContextMenus.swift"
+replace(menus, """        if !isReplyThreadHead, (!data.messageActions.options.intersection([.deleteLocally, .deleteGlobally]).isEmpty || clearCacheAsDelete) {
+""", """        if message.keptEditHistory != nil {
+            actions.append(.action(ContextMenuActionItem(text: "История правок", icon: { theme in
+                return generateTintedImage(image: UIImage(bundleImageName: "Chat/Context Menu/Edit"), color: theme.actionSheet.primaryTextColor)
+            }, action: { _, f in
+                controllerInteraction.navigationController()?.pushViewController(editHistoryController(context: context, message: message))
+                f(.default)
+            })))
+        }
+
+        if message.isKeptAfterDeletion {
+            // На сервере сообщения уже нет, поэтому убираем только свою копию.
+            let keptIds = (selectAll ? messages : [message]).filter({ $0.isKeptAfterDeletion }).map({ $0.id })
+            actions.append(.action(ContextMenuActionItem(text: "Удалить у себя", textColor: .destructive, icon: { theme in
+                return generateTintedImage(image: UIImage(bundleImageName: "Chat/Context Menu/Delete"), color: theme.actionSheet.destructiveActionTextColor)
+            }, action: { _, f in
+                let _ = context.engine.messages.removeKeptMessages(ids: keptIds).startStandalone()
+                f(.default)
+            })))
+        } else if !isReplyThreadHead, (!data.messageActions.options.intersection([.deleteLocally, .deleteGlobally]).isEmpty || clearCacheAsDelete) {
 """)
 
 # Отладочные символы не нужны, а места занимают много.
